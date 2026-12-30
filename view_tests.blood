@@ -1,0 +1,83 @@
+namespace crimson
+
+fn app() -> State {
+    let pages: Vec<Page> = [
+        Page { id: "kcm_mouse", name: "Mouse", parent: "input" }
+        Page { id: "kcm_touchpad", name: "Touchpad", parent: "input", keywords: "mouse,tap" }
+        Page { id: "kcm_wifi", name: "Wi-Fi", parent: "net" }
+    ]
+    let cats: Vec<Category> = [
+        Category { id: "input", parent: "", name: "Input", weight: 1 }
+        Category { id: "net", parent: "", name: "Network", weight: 2 }
+    ]
+    State.new(arrange(move pages, move cats), Colors.breeze())
+}
+
+fn scene(s: State) -> ui.Scene<Event> {
+    let w = ui.Scene.open<Event>(256, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+fn press(mut w: ui.Scene<Event>, mut s: State, key: ui.KeyIn) {
+    w.input_with(mut s, .Key { key }, draw, on)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+fn type_query(mut w: ui.Scene<Event>, mut s: State, text: str) {
+    s.hits = search(s.catalog.pages, text)
+    s.query = text.clone()
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+test "clicking a tile opens that page" {
+    let s = app()
+    let w = scene(s)
+    let tile = ui.key("root").child("body").index(1).child("tiles").index(2)
+    w.input_with(mut s, .Activate { id: tile }, draw, on)
+    assert s.launch == [.Page("kcm_wifi")]
+    assert s.notice == "Opening Wi-Fi…"
+}
+
+test "Enter opens the selected result, and does nothing without a search" {
+    let s = app()
+    let w = scene(s)
+    press(mut w, mut s, .Enter)
+    assert s.launch.is_empty()
+    type_query(mut w, mut s, "mouse")
+    press(mut w, mut s, .Tab)
+    press(mut w, mut s, .Enter)
+    assert s.launch == [.Page("kcm_touchpad")]
+}
+
+test "the selection stays inside the results" {
+    let s = app()
+    let w = scene(s)
+    type_query(mut w, mut s, "mouse")
+    press(mut w, mut s, .Up)
+    assert s.selected == 0
+    press(mut w, mut s, .Down)
+    press(mut w, mut s, .Down)
+    assert s.selected == 1
+}
+
+test "Escape clears a search first, then closes the window" {
+    let s = app()
+    let w = scene(s)
+    type_query(mut w, mut s, "mouse")
+    press(mut w, mut s, .Escape)
+    assert s.query.is_empty() && s.hits.is_empty() && !w.quit
+    press(mut w, mut s, .Escape)
+    assert w.quit
+}
+
+test "colors fall back one at a time" {
+    let c = read_colors("[Colors:Window]\nBackgroundNormal=1,2,3\nForegroundNormal=999,0,0\n[Other]\nDecorationFocus=9,9,9\n")
+    let d = Colors.breeze()
+    assert c.window == ui.Color.srgb(1, 2, 3, 1.0)
+    assert c.text == d.text && c.accent == d.accent
+}

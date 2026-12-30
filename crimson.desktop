@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Crimson
+GenericName=System Settings
+Comment=Open KDE settings pages quickly
+Exec=crimson
+Icon=preferences-system
+Categories=Settings;
+Keywords=settings;preferences;control;system;
+StartupWMClass=crimson

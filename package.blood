@@ -1,0 +1,11 @@
+/// Crimson: a fast front end for KDE System Settings.
+Package {
+    name: "crimson"
+    version: "0.1.0"
+    entry: "crimson.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "cbor", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+    ]
+}

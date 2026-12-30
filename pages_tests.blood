@@ -1,0 +1,54 @@
+namespace crimson
+
+fn page(name: str, keywords: str, parent: str, weight: i64) -> Page {
+    Page { id: "kcm_$name", name: name.clone(), keywords: keywords.clone(), parent: parent.clone(), weight }
+}
+
+fn sample() -> Vec<Page> {
+    [page("Mouse", "pointer,scroll wheel", "pointing", 10), page("Night Light", "blue light,colour", "display", 5)
+     page("Display", "monitor,scale", "display", 1), page("Stray", "", "missing", 1)]
+}
+
+fn cats() -> Vec<Category> {
+    [Category { id: "network", parent: "", name: "Networking", weight: 30 }
+     Category { id: "input", parent: "", name: "Input & Output", weight: 10 }
+     Category { id: "pointing", parent: "input", name: "Mouse", weight: 10 }
+     Category { id: "display", parent: "input", name: "Display", weight: 20 }]
+}
+
+test "pages are filed under their top category, and empty categories are dropped" {
+    let c = arrange(sample(), cats())
+    assert c.groups == ["Input & Output", "Other"]
+    let names: Vec<str> = []
+    for p in c.pages { names.push(p.name.clone()) }
+    assert names == ["Display", "Night Light", "Mouse", "Stray"]
+    assert c.pages[3].group == 1
+}
+
+test "a category loop does not hang" {
+    let loop_cats: Vec<Category> = [Category { id: "a", parent: "b", name: "A", weight: 1 }, Category { id: "b", parent: "a", name: "B", weight: 1 }]
+    let c = arrange([page("X", "", "a", 1)], move loop_cats)
+    assert c.groups == ["Other"]
+}
+
+test "search ranks names above keywords and needs every word" {
+    let p = sample()
+    assert search(p, "mou") == [0]
+    assert search(p, "light") == [1]
+    assert search(p, "SCROLL") == [0]
+    assert search(p, "night colour") == [1]
+    assert search(p, "night mouse").is_empty()
+    assert search(p, "   ").is_empty()
+}
+
+test "category files ignore translations" {
+    let c = parse_category("[Desktop Entry]\nName=System\nName[ar]=x\nX-KDE-Weight=7\nX-KDE-System-Settings-Category=sys\n")
+    assert c == Category { id: "sys", parent: "", name: "System", weight: 7 }
+}
+
+test "files without a usable note are skipped" {
+    assert parse_page("x", std.bytes.of_str("not a plugin")).is_none()
+    assert parse_page("x", std.bytes.of_str("")).is_none()
+    // A note that claims to be longer than the file.
+    assert parse_page("x", std.bytes.of_str("aaaaaaaaaaaaqt-project!0000000000")).is_none()
+}

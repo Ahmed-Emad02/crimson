@@ -1,0 +1,82 @@
+/// Colors and icons, taken from the KDE theme in use.
+namespace crimson
+
+const ICON_PX: u64 = 64
+/// Where Breeze-style themes keep the icons settings pages use, sharpest first.
+const ICON_DIRS: [str; 11] = [
+    "preferences/32", "apps/48", "categories/32", "devices/64", "applets/64",
+    "preferences/24", "devices/24", "actions/24", "status/24", "preferences/22", "apps/22",
+]
+
+@derive(Copy)
+pub struct Colors { window: ui.Color, view: ui.Color, text: ui.Color, muted: ui.Color, accent: ui.Color }
+
+/// Breeze Dark, for when KDE has no colors saved.
+pub fn Colors.breeze() -> Colors {
+    Colors {
+        window: ui.Color.srgb(32, 35, 38, 1.0), view: ui.Color.srgb(20, 22, 24, 1.0)
+        text: ui.Color.srgb(252, 252, 252, 1.0), muted: ui.Color.srgb(161, 169, 177, 1.0)
+        accent: ui.Color.srgb(61, 174, 233, 1.0)
+    }
+}
+
+/// The value of `key` in an INI file's `[section]`, or "".
+pub fn ini_value(text: str, section: str, key: str) -> str {
+    let inside = false
+    for line in text.lines() {
+        if line.starts_with("[") { inside = line == "[$section]"; continue }
+        if inside && line.starts_with("$key=") { return line[key.len() + 1..line.len()].trim() }
+    }
+    ""
+}
+
+fn color_or(text: str, section: str, key: str, fallback: ui.Color) -> ui.Color {
+    let parts = ini_value(text, section, key).split(",")
+    if parts.len() < 3 { return fallback }
+    let c: [u8; 3] = [0, 0, 0]
+    for i in 0..3u64 {
+        let n = std.num.parse_u64(parts[i]) catch { _ => return fallback }
+        if n > 255 { return fallback }
+        c[i] = n.to_u8()
+    }
+    ui.Color.srgb(c[0], c[1], c[2], 1.0)
+}
+
+pub fn read_colors(globals: str) -> Colors {
+    let d = Colors.breeze()
+    Colors {
+        window: color_or(globals, "Colors:Window", "BackgroundNormal", d.window)
+        view: color_or(globals, "Colors:View", "BackgroundNormal", d.view)
+        text: color_or(globals, "Colors:Window", "ForegroundNormal", d.text)
+        muted: color_or(globals, "Colors:Window", "ForegroundInactive", d.muted)
+        accent: color_or(globals, "Colors:Window", "DecorationFocus", d.accent)
+    }
+}
+
+/// Icon theme names to try, in order.
+pub fn icon_themes(globals: str, defaults: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in [ini_value(globals, "Icons", "Theme"), ini_value(defaults, "Icons", "Theme")] {
+        if !name.is_empty() && !name.contains("/") { out.push(name.clone()) }
+    }
+    out.push("breeze-dark")
+    out.push("breeze")
+    out
+}
+
+/// Breeze recolors icons through a stylesheet, which `svg` does not read, so the text color goes
+/// on the root element where `currentColor` inherits it.
+fn tint(file: str) -> str { file.replace("<svg ", "<svg color=\"#fcfcfc\" ") }
+
+/// Renders the icon called `name`, or `.None` if no theme has it.
+pub fn render_icon(themes: Vec<str>, name: str) -> Option<svg.Surface> needs { std.sys.Fs } {
+    if name.is_empty() || name.contains("/") { return .None }
+    for theme in themes {
+        for dir in ICON_DIRS {
+            let file = std.sys.Fs.read_text("/usr/share/icons/$theme/$dir/$name.svg") catch { _ => continue }
+            let made = svg.render(tint(file), ICON_PX, ICON_PX) catch { _ => continue }
+            return .Some(move made)
+        }
+    }
+    .None
+}

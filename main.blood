@@ -1,0 +1,146 @@
+/// Crimson's command line and window loop.
+namespace crimson
+
+const WIDTH: f32 = 960.0
+const HEIGHT: f32 = 640.0
+/// Icons uploaded per frame while the window is already usable.
+const ICONS_PER_FRAME: u64 = 12
+const IDLE_MS: u64 = 1000
+
+pub fn main() -> u8 { provide { std.sys.Host, ui.WindowHost } { start(std.os.args()) } }
+
+fn start(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, ui.WindowHost } {
+    if args.is_empty() { return window(false) }
+    match args[0] {
+        "--list" => list()
+        "--bench" => window(true)
+        "--shot" => if args.len() < 2 { usage() } else { shot(args[1], if args.len() > 2 { args[2] } else { "" }) }
+        _ => usage()
+    }
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: crimson [--list | --bench | --shot FILE.pam [SEARCH]]")
+    2
+}
+
+/// Prints every page as tab-separated category, name, id and icon.
+fn list() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let c = load()
+    for p in c.pages {
+        std.sys.Stdio.write_out("${c.groups[p.group]}\t${p.name}\t${p.id}\t${p.icon}\n") catch { _ => return 1 }
+    }
+    0
+}
+
+fn config(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dir = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    std.sys.Fs.read_text("$dir/$name") catch { _ => "" }
+}
+
+/// Uploads up to `limit` missing icons. False once every page has been tried.
+fn add_icons(mut s: State, mut sh: ui.Window, themes: Vec<str>, mut next: u64, limit: u64) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let end = std.num.min(next + limit, s.icons.len())
+    for i in next..end {
+        if render_icon(themes, s.catalog.pages[i].icon) is .Some(pic) {
+            s.icons[i] = sh.upload_image(pic.pixels, pic.width, pic.height)
+        }
+    }
+    next = end
+    end < s.icons.len()
+}
+
+/// Starts `kcmshell6` or `systemsettings` so that it outlives this window.
+fn launch(what: Launch) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = match what {
+        .Page(id) => { let c = std.sys.command("kcmshell6"); c.args.push(id.clone()); move c }
+        .Full => std.sys.command("systemsettings")
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    })?
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error } = move e
+            let _ = std.sys.IoChild.abort(move child)
+            fail move error
+        }
+    }
+}
+
+fn window(bench: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, ui.WindowHost } {
+    let t0 = std.perf.now_ns()
+    let globals = config("kdeglobals")
+    let themes = icon_themes(globals, config("kdedefaults/kdeglobals"))
+    let s = State.new(load(), read_colors(globals))
+    let t1 = std.perf.now_ns()
+    let sh = ui.Window.open(WIDTH, HEIGHT, "Crimson", .Dark, .Standard { min_w_pt: 720.0, min_h_pt: 420.0 })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("crimson: could not open a window (is a Vulkan driver installed?)")
+        return 2
+    }
+    defer sh.close()
+    let w = ui.Scene.open<Event>(1024, WIDTH, HEIGHT)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText {}
+    let next: u64 = 0
+    let more = true
+    let first = true
+    let open = true
+    while open {
+        let kind = w.step_host_with(s, mut sh, draw)
+        if !(kind is .Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+        if first {
+            first = false
+            w.input_with(mut s, .Focus { id: search_id() }, draw, on)
+            if bench { report("first frame", t0, t1) }
+        } else if more {
+            more = add_icons(mut s, mut sh, themes, mut next, ICONS_PER_FRAME)
+            w.invalidate()
+            if !more && bench { report("all icons", t0, t1); return 0 }
+        }
+        let wait = if more { 0 } else if w.wants_frame_now() { 8 } else { IDLE_MS }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+        open = sh.poll_inputs_with(wait, mut into, mut w, mut s, text, draw, on)
+        for what in s.launch {
+            launch(what) catch { _ => { s.notice = "Could not start it. Is kcmshell6 installed?"; w.invalidate() } }
+        }
+        s.launch.clear()
+    }
+    0
+}
+
+fn report(what: str, t0: u64, t1: u64) needs { std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    std.sys.Stdio.eprintln("$what: ${(now - t0) / 1000} us (reading pages: ${(t1 - t0) / 1000} us)")
+}
+
+/// Draws one frame off screen and saves it as a PAM image.
+fn shot(path: str, query: str) -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
+    let globals = config("kdeglobals")
+    let themes = icon_themes(globals, config("kdedefaults/kdeglobals"))
+    let s = State.new(load(), read_colors(globals))
+    let sh = ui.Window.open(WIDTH, HEIGHT, "Crimson", .Dark, .Headless {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let w = ui.Scene.open<Event>(1024, WIDTH, HEIGHT)
+    let next: u64 = 0
+    let _ = add_icons(mut s, mut sh, themes, mut next, s.icons.len())
+    if !query.is_empty() { s.hits = search(s.catalog.pages, query); s.query = query.clone() }
+    let kind = w.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    let size = sh.pixel_size()
+    let n = size.w.to_u64() * size.h.to_u64() * 4
+    let px = Vec.filled<u8>(n, 0)
+    let _ = sh.read_pixels(mut px)
+    let out = std.bytes.Bytes.new()
+    out.push_str("P7\nWIDTH ${size.w}\nHEIGHT ${size.h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+    // The window's pixels are BGRA.
+    for i in 0..n / 4 {
+        out.push_byte(px[i * 4 + 2]); out.push_byte(px[i * 4 + 1]); out.push_byte(px[i * 4]); out.push_byte(px[i * 4 + 3])
+    }
+    std.sys.Fs.write_atomic(path, out.view_of()) catch { _ => return 1 }
+    0
+}

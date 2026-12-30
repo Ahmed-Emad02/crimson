@@ -1,0 +1,201 @@
+/// The window: what it shows and how it answers input.
+namespace crimson
+
+const COLUMNS: u64 = 3
+const TILE_H: f32 = 64.0
+const ICON_PT: f32 = 32.0
+const SIDEBAR_W: f32 = 208.0
+const SEARCH: str = "search"
+const NOTICE_MS: i64 = 1500
+
+@derive(Copy, Eq)
+pub enum Msg { Group(Option<u64>), Open(u64), OpenSelected, Move(i64), Escape, Full, NoticeDone }
+
+@derive(Eq)
+pub enum Event { Ui(Msg), Query(str) }
+
+/// Something for the main loop to start.
+@derive(Eq, Show)
+pub enum Launch { Page(str), Full }
+
+pub struct State {
+    catalog: Catalog
+    colors: Colors
+    /// One per page; filled in after the first frame.
+    icons: Vec<ui.ImageId> = []
+    group: Option<u64> = .None
+    query: str = ""
+    hits: Vec<u64> = []
+    selected: u64 = 0
+    notice: str = ""
+    launch: Vec<Launch> = []
+}
+
+pub fn State.new(move catalog: Catalog, colors: Colors) -> State {
+    let n = catalog.pages.len()
+    State { catalog: move catalog, colors, icons: Vec.filled(n, ui.ImageId.none()) }
+}
+
+pub fn search_id() -> ui.Id { ui.key("root").child("side").child(SEARCH) }
+
+pub fn draw(s: State, mut v: ui.View<Event>) {
+    let c = s.colors
+    let root = v.style(ui.Style { bg: .Some(c.window), color: .Some(c.text) })
+    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        sidebar(s, mut v)
+        let body = v.style(ui.Style { bg: .Some(c.view) })
+        v.scroll("body", ui.Box { h: .Fill, gap: 20.0, style: body, pad: ui.Insets.all(24.0) }) { mut v =>
+            if !s.query.trim().is_empty() { results(s, mut v) } else { sections(s, mut v) }
+        }
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Ui(.Escape))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Ui(.OpenSelected))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Ui(.Move(COLUMNS.to_i64())))
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Ui(.Move(-COLUMNS.to_i64())))
+    // Tab moves focus as usual until there are results to step through.
+    if !s.hits.is_empty() {
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .Ui(.Move(1)))
+        v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, .Ui(.Move(-1)))
+    }
+}
+
+fn sidebar(s: State, mut v: ui.View<Event>) {
+    let c = s.colors
+    let muted = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.col("side", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, gap: 2.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        let field = v.style(ui.Style {
+            bg: .Some(c.view), radius: 6.0, border_w: 1.0, pad: ui.Insets.xy(10.0, 6.0)
+            border: .Some(if s.query.is_empty() { ui.Color.over_srgb(c.window, c.text, 0.15) } else { c.accent })
+            color: .Some(if s.query.is_empty() { c.muted } else { c.text }), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        })
+        v.field(SEARCH, "Search settings", s.query, ui.FieldSpec { style: field }) { move q => .Query(move q) }
+        v.spacer("gap", .Fill, .Fixed(8.0))
+        side_item(s, mut v, 0, "All settings", .None)
+        for i in 0..s.catalog.groups.len() { side_item(s, mut v, i + 1, s.catalog.groups[i], .Some(i)) }
+        v.space()
+        if !s.notice.is_empty() { v.text("notice", s.notice, muted) }
+        side_button(s, mut v)
+    }
+}
+
+fn side_item(s: State, mut v: ui.View<Event>, ix: u64, label: str, group: Option<u64>) {
+    let c = s.colors
+    let on = s.query.is_empty() && s.group == group
+    let st = v.style(ui.Style {
+        radius: 6.0, pad: ui.Insets.xy(10.0, 7.0), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        bg: if on { .Some(ui.Color.over_srgb(c.window, c.accent, 0.3)) } else { .None }
+        hover_bg: .Some(ui.Color.over_srgb(c.window, c.text, 0.08))
+    })
+    v.row_ix(ix, ui.Box { style: st }) { mut v =>
+        v.on_click(.Ui(.Group(group)))
+        v.label(label)
+    }
+}
+
+fn side_button(s: State, mut v: ui.View<Event>) {
+    let c = s.colors
+    let quiet = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let st = v.style(ui.Style {
+        radius: 6.0, pad: ui.Insets.xy(10.0, 7.0)
+        hover_bg: .Some(ui.Color.over_srgb(c.window, c.text, 0.08))
+    })
+    v.row("full", ui.Box { style: st }) { mut v =>
+        v.on_click(.Ui(.Full))
+        v.text("label", "Open System Settings", quiet)
+    }
+}
+
+fn heading(s: State, mut v: ui.View<Event>, text: str) {
+    let st = v.style(ui.Style { color: .Some(s.colors.text), font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
+    v.text("heading", text, st)
+}
+
+fn sections(s: State, mut v: ui.View<Event>) {
+    for g in 0..s.catalog.groups.len() {
+        if s.group is .Some(only) && only != g { continue }
+        let members: Vec<u64> = []
+        for i in 0..s.catalog.pages.len() { if s.catalog.pages[i].group == g { members.push(i) } }
+        v.col_ix(g, ui.Box { gap: 10.0 }) { mut v =>
+            heading(s, mut v, s.catalog.groups[g])
+            tiles(s, mut v, members, .None)
+        }
+    }
+}
+
+fn results(s: State, mut v: ui.View<Event>) {
+    if s.hits.is_empty() {
+        heading(s, mut v, "Nothing matches “${s.query.trim()}”")
+        return
+    }
+    v.col("results", ui.Box { gap: 10.0 }) { mut v =>
+        heading(s, mut v, "Results")
+        tiles(s, mut v, s.hits, .Some(s.selected))
+    }
+}
+
+fn tiles(s: State, mut v: ui.View<Event>, pages: Vec<u64>, selected: Option<u64>) {
+    let cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+    v.grid("tiles", ui.Box { gap: 10.0 }, cols) { mut v =>
+        for i in 0..pages.len() { tile(s, mut v, pages[i], selected == .Some(i)) }
+    }
+}
+
+fn tile(s: State, mut v: ui.View<Event>, ix: u64, selected: bool) {
+    let c = s.colors
+    let p = s.catalog.pages[ix]
+    let st = v.style(ui.Style {
+        radius: 8.0, border_w: 1.0, clip_children: true
+        bg: .Some(ui.Color.over_srgb(c.view, c.text, 0.05))
+        hover_bg: .Some(ui.Color.over_srgb(c.view, c.text, 0.11))
+        border: .Some(if selected { c.accent } else { ui.Color.over_srgb(c.view, c.text, 0.09) })
+    })
+    let name = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    v.row_ix(ix, ui.Box { h: .Fixed(TILE_H), gap: 12.0, align: .Center, style: st, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        v.on_click(.Ui(.Open(ix)))
+        v.image("icon", ui.Size { w: ICON_PT, h: ICON_PT }, s.icons[ix])
+        v.text_box("name", p.name, .Fill, .Hug, name)
+    }
+}
+
+pub fn on(mut s: State, move ev: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    match move ev {
+        .Query(q) => {
+            s.hits = search(s.catalog.pages, q)
+            s.query = move q
+            s.selected = 0
+        }
+        .Ui(msg) => match msg {
+            .Group(g) => { s.group = g; clear_search(mut s) }
+            .Open(ix) => open(mut s, ix, mut cmds)
+            .OpenSelected => if s.selected < s.hits.len() { open(mut s, s.hits[s.selected], mut cmds) }
+            .Move(by) => if !s.hits.is_empty() {
+                let last = s.hits.len().to_i64() - 1
+                s.selected = std.num.clamp(s.selected.to_i64() + by, 0, last).to_u64()
+            }
+            .Escape => if s.query.is_empty() { cmds.quit() } else { clear_search(mut s) }
+            .Full => {
+                s.launch.push(.Full)
+                notice(mut s, "Opening System Settings…", mut cmds)
+            }
+            .NoticeDone => s.notice.clear()
+        }
+    }
+    move cmds
+}
+
+fn clear_search(mut s: State) {
+    s.query = ""
+    s.hits = []
+    s.selected = 0
+}
+
+fn open(mut s: State, ix: u64, mut cmds: ui.Cmds<Event>) {
+    s.launch.push(.Page(s.catalog.pages[ix].id.clone()))
+    let text = "Opening ${s.catalog.pages[ix].name}…"
+    notice(mut s, text, mut cmds)
+}
+
+fn notice(mut s: State, text: str, mut cmds: ui.Cmds<Event>) {
+    s.notice = text.clone()
+    cmds.after(std.time.millis(NOTICE_MS), .Ui(.NoticeDone))
+}

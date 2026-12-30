@@ -1,0 +1,202 @@
+/// Finds KDE's settings pages. Every page is a Qt plugin that carries its name, icon, category and
+/// search keywords as CBOR in an ELF note, so nothing here has to load the plugin itself.
+namespace crimson
+
+/// Plugin roots used by Arch, Fedora/openSUSE and Debian.
+const PLUGIN_ROOTS: [str; 3] = [
+    "/usr/lib/qt6/plugins", "/usr/lib64/qt6/plugins", "/usr/lib/x86_64-linux-gnu/qt6/plugins",
+]
+const PLUGIN_DIRS: [str; 2] = ["plasma/kcms/systemsettings", "plasma/kcms/systemsettings_qwidgets"]
+const CATEGORY_DIR: str = "/usr/share/systemsettings/categories"
+/// Name of the note's owner, followed in the file by a NUL, a 4-byte header, then the CBOR map.
+const NOTE_OWNER: str = "qt-project!"
+const NOTE_TO_CBOR: u64 = 16
+/// The note is the first section, so its header sits near the start of the file.
+const NOTE_SEARCH: u64 = 4096
+const OTHER: str = "Other"
+
+@derive(Eq, Show)
+pub struct Page {
+    /// Plugin id, as `kcmshell6` takes it.
+    id: str
+    name: str
+    about: str = ""
+    icon: str = ""
+    /// Lower-case search words, separated by commas.
+    keywords: str = ""
+    parent: str = ""
+    weight: i64 = 100
+    /// Index into `Catalog.groups`.
+    group: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Category { id: str, parent: str, name: str, weight: i64 }
+
+pub struct Catalog { pages: Vec<Page>, groups: Vec<str> }
+
+fn text_at(doc: cbor.Doc, map: cbor.NodeId, data: [u8], key: str) -> str {
+    let .Some(node) = doc.get_text(map, data, key) else { return "" }
+    doc.as_str(node, data) ?? ""
+}
+
+/// Reads one plugin's embedded description. `.None` when it has none, or belongs to another app.
+pub fn parse_page(id: str, file: [u8]) -> Option<Page> {
+    let head = std.num.min(file.len(), NOTE_SEARCH)
+    let at = std.bytes.find(file, 0, head, NOTE_OWNER)
+    if at == head || at < 8 || at + NOTE_TO_CBOR >= file.len() { return .None }
+    // The note header is name size, description size, type: three little-endian u32s.
+    let size = u32_le(file, at - 8)
+    if size <= 4 { return .None }
+    let start = at + NOTE_TO_CBOR
+    let end = start + size - 4
+    if end > file.len() { return .None }
+    let data = file[start..end]
+    let doc = cbor.Doc.parse_with(data, cbor.Options { allow_trailing: true }) catch { _ => return .None }
+    let .Some(meta) = metadata(doc, data) else { return .None }
+    if text_at(doc, meta, data, "X-KDE-ParentApp") == "kinfocenter" { return .None }
+    let parent = text_at(doc, meta, data, "X-KDE-System-Settings-Parent-Category")
+    if parent == "rootcategory" { return .None }
+    let .Some(plugin) = doc.get_text(meta, data, "KPlugin") else { return .None }
+    let name = text_at(doc, plugin, data, "Name")
+    if name.is_empty() { return .None }
+    let weight: i64 = 100
+    if doc.get_text(meta, data, "X-KDE-Weight") is .Some(w) { weight = doc.as_i64(w) ?? 100 }
+    .Some(Page {
+        id: id.clone(), name: move name, weight, parent: move parent
+        about: text_at(doc, plugin, data, "Description")
+        icon: text_at(doc, plugin, data, "Icon")
+        keywords: std.text.ascii_lower_str(text_at(doc, meta, data, "X-KDE-Keywords"))
+    })
+}
+
+fn u32_le(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() + b[at + 1].to_u64() * 256 + b[at + 2].to_u64() * 65536 + b[at + 3].to_u64() * 16777216
+}
+
+/// Qt keys the plugin's own metadata with the integer 4.
+fn metadata(doc: cbor.Doc, data: [u8]) -> Option<cbor.NodeId> {
+    let it = doc.map_iter(doc.root())
+    while it.next(doc) is .Some(entry) {
+        if doc.as_u64(entry.0) == .Some(4) { return .Some(entry.1) }
+    }
+    .None
+}
+
+/// Reads a category's `.desktop` file, ignoring translated keys.
+pub fn parse_category(text: str) -> Category {
+    let c = Category { id: "", parent: "", name: "", weight: 100 }
+    for line in text.lines() {
+        let eq = line.find("=") catch { NotFound { .. } => continue }
+        let value = line[eq + 1..line.len()].trim()
+        match line[0..eq] {
+            "X-KDE-System-Settings-Category" => c.id = move value
+            "X-KDE-System-Settings-Parent-Category" => c.parent = move value
+            "Name" => c.name = move value
+            "X-KDE-Weight" => c.weight = std.num.parse_i64(value) catch { _ => 100 }
+            _ => {}
+        }
+    }
+    c
+}
+
+/// The top-level category above `id`, or `.None` if `id` is unknown.
+fn top_of(cats: Vec<Category>, id: str) -> Option<u64> {
+    let want = id.clone()
+    // A bad file could name a loop, so climb at most once per category.
+    for _ in 0..=cats.len() {
+        let .Some(i) = cats.find_index { c => c.id == want } else { return .None }
+        if cats[i].parent.is_empty() { return .Some(i) }
+        want = cats[i].parent.clone()
+    }
+    .None
+}
+
+/// Files every page under its top-level category, in KDE's own order.
+pub fn arrange(move pages: Vec<Page>, move cats: Vec<Category>) -> Catalog {
+    cats.sort_by { (a: Category, b: Category) -> Ordering => a.weight.cmp(b.weight) }
+    let groups: Vec<str> = []
+    let slot: Vec<Option<u64>> = []
+    for i in 0..cats.len() {
+        let used = pages.find_index { p => top_of(cats, p.parent) == .Some(i) }.is_some()
+        slot.push(if used { .Some(groups.len()) } else { .None })
+        if used { groups.push(cats[i].name.clone()) }
+    }
+    let other = groups.len()
+    let strays = false
+    for p in mut pages {
+        let found: Option<u64> = .None
+        if top_of(cats, p.parent) is .Some(top) { found = slot[top] }
+        if found is .None { strays = true }
+        p.group = found ?? other
+    }
+    if strays { groups.push(OTHER.clone()) }
+    pages.sort_by { (a: Page, b: Page) -> Ordering =>
+        if a.group != b.group { a.group.cmp(b.group) }
+        else if a.weight != b.weight { a.weight.cmp(b.weight) }
+        else { a.name.cmp(b.name) }
+    }
+    Catalog { pages: move pages, groups: move groups }
+}
+
+/// Reads the pages and categories installed on this computer.
+pub fn load() -> Catalog needs { std.sys.Fs } {
+    let pages: Vec<Page> = []
+    for root in PLUGIN_ROOTS {
+        for dir in PLUGIN_DIRS {
+            let path = "$root/$dir"
+            let files = std.sys.Fs.list(path) catch { _ => continue }
+            for f in files {
+                if !f.name.ends_with(".so") { continue }
+                let bytes = std.sys.Fs.read("$path/${f.name}") catch { _ => continue }
+                let id = f.name.replace(".so", "")
+                if parse_page(id, bytes) is .Some(p) { pages.push(move p) }
+            }
+        }
+        if pages.len() > 0 { break }
+    }
+    let cats: Vec<Category> = []
+    let files = std.sys.Fs.list(CATEGORY_DIR) catch { _ => [] }
+    for f in files {
+        let text = std.sys.Fs.read_text("$CATEGORY_DIR/${f.name}") catch { _ => continue }
+        cats.push(parse_category(text))
+    }
+    arrange(move pages, move cats)
+}
+
+/// How well `p` answers one lower-case word: 0 is no match.
+fn word_score(p: Page, word: str) -> u64 {
+    let name = std.text.ascii_lower_str(p.name)
+    if name == word { return 100 }
+    if name.starts_with(word) { return 80 }
+    if name.contains(" $word") { return 60 }
+    if name.contains(word) { return 40 }
+    if p.keywords.starts_with(word) || p.keywords.contains(",$word") { return 25 }
+    if p.keywords.contains(word) { return 15 }
+    if std.text.ascii_lower_str(p.about).contains(word) { return 8 }
+    0
+}
+
+/// Enough to fill the smallest window, so the selected result is never out of sight.
+const MAX_HITS: u64 = 12
+
+/// Indexes of the best `MAX_HITS` pages matching every word of `query`, best first.
+pub fn search(pages: Vec<Page>, query: str) -> Vec<u64> {
+    let words = std.text.ascii_lower_str(query).split(" ").filter { w => !w.is_empty() }
+    let hits: Vec<(u64, u64)> = []
+    if words.is_empty() { return [] }
+    for i in 0..pages.len() {
+        let total: u64 = 0
+        let all = true
+        for w in words {
+            let s = word_score(pages[i], w)
+            if s == 0 { all = false }
+            total += s
+        }
+        if all { hits.push((total, i)) }
+    }
+    hits.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let out: Vec<u64> = []
+    for h in hits { if out.len() < MAX_HITS { out.push(h.1) } }
+    out
+}
